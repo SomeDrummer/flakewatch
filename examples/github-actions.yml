@@ -1,0 +1,127 @@
+# Example: wiring flakewatch into a repository that runs Playwright on GitHub Actions.
+#
+# Three moments:
+#   1. Every push to main feeds the history.
+#   2. Every pull request gets a triage comment; the job fails only on failures the change caused.
+#   3. A scheduled job publishes the report, notifies Slack and opens a PR with quarantine changes.
+#
+# flakewatch runs from a checkout of its repository: Node does not strip TypeScript types
+# inside node_modules, so it is not installed as a package.
+name: E2E
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 6 * * 1-5' # weekdays, 06:17 UTC
+
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  FLAKEWATCH: node .flakewatch/src/cli.ts
+  HISTORY: .flakewatch-data/history.ndjson
+
+jobs:
+  e2e:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with:
+          repository: SomeDrummer/flakewatch
+          path: .flakewatch
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci && npx playwright install --with-deps chromium
+
+      # A cache is the simplest store, but it can be evicted. In production, keep the history
+      # somewhere durable: an object store, or a dedicated branch.
+      - uses: actions/cache/restore@v5
+        with:
+          path: .flakewatch-data
+          key: flakewatch-history-${{ github.run_id }}
+          restore-keys: flakewatch-history-
+
+      - name: Run the tests
+        id: tests
+        continue-on-error: true # the triage below decides whether the job fails
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_NAME: results.json
+        run: npx playwright test --reporter=list,json
+
+      - name: Record the run (main only)
+        if: github.ref == 'refs/heads/main'
+        run: $FLAKEWATCH ingest results.json --history $HISTORY
+
+      - uses: actions/cache/save@v5
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: .flakewatch-data
+          key: flakewatch-history-${{ github.run_id }}
+
+      - name: Triage the failures
+        if: github.event_name == 'pull_request' && steps.tests.outcome == 'failure'
+        run: $FLAKEWATCH triage results.json --history $HISTORY --quarantine quarantine.json --out triage.md
+
+      - name: Fail the build on main when tests failed
+        if: github.event_name != 'pull_request' && steps.tests.outcome == 'failure'
+        run: exit 1
+
+      - name: Comment on the pull request
+        if: always() && github.event_name == 'pull_request' && hashFiles('triage.md') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr comment ${{ github.event.pull_request.number }} --body-file triage.md --edit-last \
+            || gh pr comment ${{ github.event.pull_request.number }} --body-file triage.md
+
+  report:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with:
+          repository: SomeDrummer/flakewatch
+          path: .flakewatch
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: actions/cache/restore@v5
+        with:
+          path: .flakewatch-data
+          key: flakewatch-history-${{ github.run_id }}
+          restore-keys: flakewatch-history-
+
+      - name: Analyse, publish the report and notify Slack
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.FLAKEWATCH_SLACK_WEBHOOK }}
+        run: |
+          $FLAKEWATCH analyze --history $HISTORY --config flakewatch.config.json \
+            --quarantine quarantine.json --write-quarantine --out-dir flakewatch-report \
+            --report-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --notify
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: flakewatch-report
+          path: flakewatch-report/
+
+      - name: Propose the quarantine changes as a pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git diff --quiet quarantine.json && exit 0
+          branch="flakewatch/quarantine-$(date -u +%Y-%m-%d)"
+          git config user.name "flakewatch[bot]"
+          git config user.email "flakewatch@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -am "test: update the flaky test quarantine"
+          git push origin "$branch"
+          gh pr create --title "Update the flaky test quarantine" --body-file flakewatch-report/report.md

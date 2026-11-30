@@ -1,0 +1,12 @@
+{
+  "windowDays": 14,
+  "mainBranches": ["main"],
+  "pipelineMinutes": 22,
+  "flaky": { "minEvents": 2, "minLowerBound": 0.01 },
+  "quarantine": { "ttlDays": 14, "releaseAfterCleanRuns": 20, "maxShareOfSuite": 0.03 },
+  "ownership": {
+    "codeownersPath": ".github/CODEOWNERS",
+    "pathPrefixes": { "chromium": "e2e/", "api": "services/api/" }
+  },
+  "report": { "topN": 10 }
+}
