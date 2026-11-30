@@ -1,0 +1,5 @@
+node_modules/
+out/
+flakewatch-report/
+*.ndjson
+.DS_Store
